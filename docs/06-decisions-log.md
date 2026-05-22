@@ -1,0 +1,276 @@
+# dobe-MVP — Decisions Log
+
+A running record of every architectural, technical, or product decision made on the project. Every decision has: a number, a date, a question, the chosen answer, and the reasoning. Decisions are append-only — to reverse one, add a new entry that supersedes it.
+
+---
+
+## How to Use This File
+
+When a non-trivial choice is made in any chat, add an entry here using the template at the bottom. This file is the source of truth — if `00-project-instructions.md` and this file disagree, this file wins, and the instructions file is updated to match.
+
+---
+
+## Decisions
+
+### #001 — Token Encryption Strategy
+
+**Date:** Project kickoff.
+**Question:** How do we encrypt Meta access tokens at rest in Supabase?
+**Choice:** Supabase Vault (built on pgsodium). Tokens are stored by reference — `platform_accounts.access_token_secret_id` holds the Vault secret ID, never the plaintext token.
+**Reasoning:** Built-in, audited, no extra dependencies. pgsodium with custom encryption requires us to manage the key separately, which adds operational risk. Plaintext is obviously off the table.
+**Trade-offs:** Vault is Postgres-extension-based, so backups must include the keychain. Documented in operational runbook.
+
+---
+
+### #002 — n8n Hosting
+
+**Date:** Project kickoff.
+**Question:** Run n8n on n8n.cloud or self-host on a VPS?
+**Choice:** n8n.cloud for the MVP.
+**Reasoning:** Stable HTTPS webhook URL out of the box (required by Meta), managed updates, no ops burden for a solo developer. Self-hosting is cheaper at scale but the cost saving is not meaningful at MVP volume.
+**Migration path:** If monthly costs exceed ~$200, migrate to self-hosted on a $20/month VPS with Caddy for TLS.
+
+---
+
+### #003 — Analysis Trigger Mechanism
+
+**Date:** Project kickoff.
+**Question:** When a new interaction is created, how does the analysis workflow get triggered?
+**Choice:** The collection workflow calls the analysis workflow directly (chaining within n8n), passing the new `interaction_id`.
+**Reasoning:** Simpler debugging (one execution trace per interaction), no Supabase-to-n8n webhook hop, no risk of trigger storms. Database triggers are powerful but harder to introspect when something goes wrong.
+**Trade-offs:** If we ever want to backfill analyses for historical interactions, we need a separate batch workflow, not a trigger. Acceptable.
+
+---
+
+### #004 — Webhook Staging
+
+**Date:** Project kickoff.
+**Question:** Process incoming Meta webhooks inline, or stage them in a table first and process async?
+**Choice:** Stage in `webhook_events`, return 200 OK immediately, process async via the collection workflow.
+**Reasoning:** Meta requires receipt acknowledgement within 20 seconds or it considers the webhook failed and retries. Inline processing (which involves Graph API calls and an LLM call) cannot reliably finish in time. Staging also provides an audit trail and replay capability if processing logic has a bug.
+**Trade-offs:** One extra table, one extra workflow, ~1 second extra latency before analysis. Acceptable.
+
+---
+
+### #005 — LLM Model
+
+**Date:** Project kickoff (revised from initial Claude choice).
+**Question:** Which LLM for both analysis and chatbot?
+**Choice:** `gemini-2.5-flash` for both.
+**Reasoning:** Stable (not Preview), cost-efficient ($0.30/$2.50 per million input/output tokens at decision time), strong multilingual including Arabic, supports `response_schema` for guaranteed structured output. A single model for both keeps the integration surface small.
+**Trade-offs:** Gemini 2.5 Flash may handle some Arabic dialects less idiomatically than Claude Sonnet. Mitigation: explicit dialect guidance in system prompts, and a planned quality review with 20+ real comments after Step 5.
+**Open item:** Lock the exact pricing values in the cost formula. As of decision time the values are:
+- Input: $0.30 per 1M tokens
+- Output: $2.50 per 1M tokens
+
+Verify against current Gemini API pricing before deploying. Update here if changed.
+
+---
+
+### #006 — Language Detection
+
+**Date:** Project kickoff.
+**Question:** Use a dedicated language detection step (e.g. fastText or cld3) before the LLM call, or let the LLM detect language itself?
+**Choice:** The LLM detects language as part of its structured response (`language` field in analysis schema, `detected_language` in chatbot schema).
+**Reasoning:** Fewer moving parts, lower latency, and Gemini handles mixed Arabic/English and Arabizi correctly in our testing. A separate detector would struggle with code-switching.
+**Trade-offs:** A tiny token cost (one extra field in the response). Negligible.
+
+---
+
+### #013 — n8n Variables Not Available — Use Credentials + Data Tables
+
+**Date:** Step 2 preparation.
+**Question:** How do we manage configuration and secrets in n8n workflows given that the Variables feature is not available on the current n8n cloud plan?
+**Choice:** Two-tier approach:
+- **Credentials** for every sensitive secret (META_APP_SECRET, SUPABASE_SERVICE_ROLE_KEY, SUPABASE_JWT_SECRET, OAUTH_STATE_SIGNING_SECRET, WEBHOOK_VERIFY_TOKEN, GEMINI_API_KEY, etc.)
+- **Data Table (`dobe_config`)** for non-sensitive runtime config (META_APP_ID, META_GRAPH_API_VERSION, META_OAUTH_SCOPES, redirect URLs, SUPABASE_URL, LLM model name, system prompts, temperature, feature flags)
+**Architecture pattern:** Every workflow loads config from the Data Table once at the start (first node), normalizes it in a Set/Code node (second node), then all subsequent nodes reference `{{$json.field_name}}`. No repeated table lookups. No `{{$vars.*}}` anywhere.
+**Reasoning:** n8n Credentials are the correct home for secrets — they're encrypted, access-controlled, and auditable. Data Tables are the correct home for dynamic config that may change without redeploying a workflow. This pattern also makes workflows testable: swap one Data Table row to change behavior without touching the workflow.
+**Trade-offs:** Every workflow needs two setup nodes. Acceptable — it's a fixed overhead and the pattern is consistent across all workflows.
+
+---
+
+## Template for New Decisions
+
+```
+### #NNN — Short title
+
+**Date:** YYYY-MM-DD
+**Question:** What is being decided?
+**Choice:** The answer.
+**Reasoning:** Why this answer over the alternatives. Mention what was rejected.
+**Trade-offs:** What we give up by choosing this. What could make us revisit it.
+```
+
+---
+
+## Decisions Added During Step 1 (Schema Migration)
+
+### #007 — Helper Functions Live in `private` Schema
+
+**Date:** Step 1 execution.
+**Question:** Where should `auth_client_id()` and any future helper functions referenced by RLS policies live?
+**Choice:** A dedicated `private` schema, not `public`.
+**Reasoning:** PostgREST automatically exposes every function in `public` as an RPC endpoint (`/rest/v1/rpc/<function_name>`). Even with `EXECUTE` revoked from the `anon` and `authenticated` roles, the endpoint exists, and the Supabase Security Advisor flags it as a `WARN` (`anon_security_definer_function_executable` and the authenticated equivalent). The `private` schema is not exposed by PostgREST, so the endpoint never exists.
+**Trade-offs:** All RLS policies must use the fully-qualified name `private.auth_client_id()`. The `private` schema needs `usage` grants for `authenticated` and `service_role`. Negligible.
+
+---
+
+### #008 — `SECURITY DEFINER` Functions Set `search_path = ''`
+
+**Date:** Step 1 execution.
+**Question:** How do we prevent `search_path` injection attacks on `SECURITY DEFINER` functions?
+**Choice:** Every `SECURITY DEFINER` function declares `set search_path = ''` and uses fully-qualified table references inside its body (e.g. `public.user_profiles`, not `user_profiles`).
+**Reasoning:** Without a fixed `search_path`, an attacker can create a malicious schema in their own `search_path` that shadows the tables the function expects to read, hijacking the function's behavior at execution time. The Advisor flagged this as `function_search_path_mutable`.
+**Trade-offs:** Slightly more verbose function bodies (must qualify every reference). Worth it.
+
+---
+
+### #009 — RLS Policies Wrap Auth Calls in Subqueries
+
+**Date:** Step 1 execution.
+**Question:** Should RLS policies call `auth.uid()` and `private.auth_client_id()` directly, or wrap them in `(select ...)` subqueries?
+**Choice:** Always wrap: `(select auth.uid())` and `(select private.auth_client_id())`.
+**Reasoning:** A bare function call in an RLS policy is re-evaluated once per row in the result set. Wrapping it in a subquery is a documented Postgres planner hint that caches the result for the whole query. At scale (thousands of rows per query) this is the difference between linear and constant overhead. The Advisor flagged the direct-call form as `auth_rls_initplan`.
+**Trade-offs:** None functional. Slightly more verbose policy bodies.
+
+---
+
+### #010 — Views Used by End Users Must Set `security_invoker = on`
+
+**Date:** Step 1 execution.
+**Question:** How do views interact with RLS?
+**Choice:** Any view that end users query (e.g. `daily_analysis_summary`) is created with `with (security_invoker = on)`.
+**Reasoning:** By default, Postgres views run with the privileges of the view's owner (usually `postgres` / superuser), which means they bypass RLS on underlying tables. The Advisor flags this as `CRITICAL` (`security_definer_view`). With `security_invoker = on`, the view runs with the caller's privileges and inherits the RLS policies of its base tables.
+**Trade-offs:** None for our use case. A few advanced patterns (cross-tenant aggregations for admin dashboards) might want the opposite, but not in dobe-MVP.
+
+---
+
+### #011 — Service-Role-Only Tables Get an Explicit Deny Policy
+
+**Date:** Step 1 execution.
+**Question:** How do we declare that a table (like `webhook_events`) is intentionally locked to service-role-only access?
+**Choice:** Enable RLS and add a policy `for all to authenticated, anon using (false) with check (false)`. Also add a `comment on table` explaining the intent.
+**Reasoning:** RLS-enabled-with-no-policies triggers the `rls_enabled_no_policy` linter finding, because it's ambiguous — the table is locked, but the linter can't tell if that's by design or by mistake. An explicit `false` policy declares the intent. The service role bypasses RLS entirely, so it's unaffected.
+**Trade-offs:** None.
+
+---
+
+### #012 — Supabase SQL Editor Can Partial-Execute Large Batches
+
+**Date:** Step 1 execution.
+**Question:** How do we guarantee a multi-statement migration ran to completion?
+**Choice:** After every migration, run a verification query to count expected objects (tables, policies, indexes) and compare against the spec. Do not declare a step done based on "no error displayed".
+**Reasoning:** During Step 1, a batch containing 15 `create policy` statements completed without any error message, but only 5 of the policies were actually created. This is a known failure mode of the Supabase SQL Editor for large batches. The verification query (`select tablename, count(policyname) from pg_policies group by tablename`) caught it. Without that verification we would have moved to Step 2 with broken RLS.
+**Trade-offs:** Adds one extra query per migration. Trivial cost; the rule is now part of every migration step.
+
+---
+
+### #013 — n8n Workflow Config Loading Pattern
+
+**Date:** 2026-05-17
+**Question:** Our n8n cloud plan does not include the Variables feature, so `{{$vars.*}}` is unavailable. How do we prevent hardcoded values across workflows while still keeping config and secrets cleanly separated?
+**Choice:**
+- Secrets live in n8n Credentials.
+- Non-secret config lives in an n8n Data Table named `dobe_config`.
+- Every workflow begins with Node 1 (read `dobe_config`) → Node 2 (Set node that normalizes rows into a flat JSON object) → all subsequent nodes reference `{{$json.<field_name>}}` for config and n8n Credentials for secrets.
+- The webhook receiver is an exception: Credentials only, no Data Table lookup, to preserve the <1 second response SLA from Rule #5.
+**Reasoning:** Enforces Rule #1 (no hardcoded values) in a way that is practical on our current n8n plan. Load-once-then-normalize reduces per-execution lookups and keeps the source of truth in one editable place. Using Credentials for secrets keeps them encrypted at rest and out of workflow exports; using the Data Table for non-secrets keeps non-sensitive config easy to update without touching workflows.
+**Trade-offs:** Every workflow (except the webhook receiver) gains a hard dependency on the `dobe_config` Data Table. If the table is missing keys or empty, workflows will fail at Node 2. Mitigation: maintain a seed list of required keys and verify it is populated before running any workflow. Codified as Coding Rule #18.
+
+**Note:** This decision was originally documented twice in this file under slightly different titles (one entry referenced n8n cloud, one referenced the self-hosted setup). The duplicate has been consolidated into this single canonical entry. The pattern itself is unchanged. Modified in scope by Decision #016 — for OAuth and webhook secrets, FastAPI env is the source of truth, not n8n Credentials.
+
+---
+
+### #014 — n8n Hosting: Self-hosted on Easypanel (supersedes #002)
+
+**Date:** 2026-05-17
+**Question:** Decision #002 chose n8n.cloud. The actual implementation uses self-hosted n8n on Easypanel. Should we keep self-hosted?
+**Choice:** Keep self-hosted on Easypanel. Decision #002 is superseded.
+**Reasoning:** The self-hosted instance is already running, has a stable HTTPS URL via Easypanel, and the operator has full control over the environment. Self-hosted also avoids the n8n cloud Variables limitation (the reason we adopted the dobe_config pattern in Decision #013).
+**Trade-offs:** Operator is responsible for n8n login security, Easypanel admin security, and the N8N_ENCRYPTION_KEY. No managed updates — must be done manually.
+
+---
+
+### #015 — OAuth State Signing Secret Stored in Supabase Vault
+
+**Date:** 2026-05-20
+**Question:** Where should the OAuth state signing secret (used to HMAC-sign the `state` parameter in the Meta OAuth flow) be stored, given that the n8n instance is hosted on a third-party host (muslim-host.com) and env vars on that container cannot be fully trusted?
+**Choice:** Store the signing secret in Supabase Vault. Access it from n8n via a SECURITY DEFINER RPC `public.get_vault_secret(text)` with `search_path = ''`, granted to `service_role` only.
+**Reasoning:** The operator does not control the muslim-host Easypanel admin, which means env vars on the n8n container are visible to hosting staff. n8n Credentials are encrypted at rest within n8n but the encryption key itself sits in the same environment. Supabase Vault is operator-controlled, encrypted with a key the operator owns, and accessed only via an authenticated RPC call. The RPC pattern keeps the secret out of n8n's persistent storage entirely — it's fetched on demand at workflow execution time and lives only in workflow memory.
+**Trade-offs:** One extra RPC call per OAuth initiate request (negligible latency). Workflow depends on the RPC and Vault both being reachable. The `get_vault_secret` function must be carefully scoped — service_role grant only, no PostgREST exposure beyond service_role.
+**Status:** **Superseded by #016.** Once FastAPI on Railway owns the OAuth flow, the signing secret moves to FastAPI's env (which the operator controls). The RPC and Vault entry remain in the database but are no longer load-bearing for OAuth. Either can be removed during cleanup, or kept for future legitimate Vault use.
+
+---
+
+### #016 — Architecture Split: FastAPI Backend Owns Security, n8n Owns AI Orchestration
+
+**Date:** 2026-05-21
+**Question:** After hitting the n8n crypto restriction in Substep 2.2, and recognizing that every security-sensitive workflow (OAuth state signing, webhook signature verification, token exchange, JWT handling) is fighting n8n's runtime model rather than using it, should security-critical infrastructure move out of n8n into a dedicated backend?
+
+**Choice:** Yes. The MVP architecture is split into two distinct layers:
+
+**FastAPI Backend (new) — owns:**
+- All authentication and session management
+- Meta OAuth flow (initiate + callback)
+- OAuth state signing and verification (HMAC)
+- Webhook receivers (Meta) including X-Hub-Signature-256 verification
+- Token exchange (short-lived → long-lived) and storage via Supabase Vault
+- Token refresh cron
+- The HTTP API surface consumed by the frontend
+- Job dispatch to n8n (writing to job tables in Supabase, or triggering internal n8n webhooks with a shared secret)
+
+**n8n — retained for:**
+- AI orchestration (Gemini analysis calls)
+- Collection workflow (read webhook_events, call Graph API enrichment, write to posts/customers/interactions)
+- Analysis workflow (chained from collection, calls Gemini, writes to analyses)
+- Chatbot workflow (called by FastAPI, queries summary view, calls Gemini)
+- Scheduled batch jobs (if any) that have no security context
+
+**Data flow:**
+Frontend → FastAPI → Supabase (writes job rows) → n8n (reads jobs, calls external APIs, writes results to Supabase) → FastAPI (reads results) → Frontend.
+
+n8n never calls back into FastAPI. n8n never holds user session state. n8n never receives or verifies security tokens.
+
+**Deployment:** FastAPI hosted on Railway initially (env vars under operator control, HTTPS out of the box). Migration path to a self-managed VPS later if costs or control requirements change. n8n stays on its current Easypanel/muslim-host instance.
+
+**Reasoning:**
+
+1. n8n's runtime is restrictive in ways that fight security-critical work. The community edition on this host disallows `require('crypto')`, has no global crypto, and the Crypto node's HMAC support depends on version. Every workaround (Vault RPC for the signing secret, sub-workflow for signing, etc.) added complexity without solving the fundamental mismatch.
+
+2. n8n workflow graphs are the wrong abstraction for stateful, security-critical request/response logic. They are excellent for linear "fetch → transform → write" pipelines, which is what AI orchestration actually is.
+
+3. The current hosting situation (third-party muslim-host) means env vars on the n8n container cannot be trusted for the most sensitive secrets. Moving secrets to FastAPI on Railway (or any operator-controlled host) restores normal env-based secret management.
+
+4. Frontend → n8n directly was always going to leak n8n's URL structure, error formats, and auth model. FastAPI in front gives a single place to enforce auth, shape responses, rate-limit, and version the API.
+
+5. The cost of switching now is ~1 day of redone work (Substep 2.1 n8n Credentials + dobe_config become partially irrelevant for OAuth/webhook secrets; Substep 2.2 sub-workflow is discarded). The cost of switching after Step 3 or Step 5 is a week-plus. This is the cleanest inflection point.
+
+**Trade-offs:**
+- Deployment surface increases: FastAPI container, its env, its logs, its deploy pipeline are new ops responsibilities.
+- Local development gets harder: needs FastAPI running locally + ngrok (or similar) for Meta to reach the callback during testing.
+- Substep 2.1 work in n8n (Credentials, dobe_config) is partially discarded. `dobe_config` is retained only for n8n-internal config (AI model name, prompts, feature flags consumed inside n8n workflows). OAuth and webhook secrets move to FastAPI env.
+- The FastAPI ↔ n8n contract must be designed carefully. n8n must never initiate calls back into FastAPI for business decisions. See Coding Rule #19.
+
+**Supersedes / modifies:**
+- **#015 (Vault for signing secret):** Superseded. With FastAPI on Railway, the signing secret lives in FastAPI's env. The `get_vault_secret` RPC remains in the database for any future legitimate use but is no longer load-bearing for OAuth.
+- **#013 (n8n Credentials + dobe_config pattern):** Modified in scope. Pattern still applies to n8n-internal config (Gemini API key in Credentials, model name and prompts in dobe_config). OAuth and webhook secrets are out of scope — they live in FastAPI env.
+- **#014 (n8n self-hosted on Easypanel):** Unchanged. n8n stays on Easypanel; FastAPI is a new service on Railway.
+
+**Open items:**
+- Final Railway project setup (Phase A).
+- The job-dispatch mechanism FastAPI → n8n: shared-secret webhook trigger vs job-table polling. Defer until Phase D; both work, decide based on what's simpler when we get there.
+
+---
+
+## Template for New Decisions
+
+```
+### #NNN — Short title
+
+**Date:** YYYY-MM-DD
+**Question:** What is being decided?
+**Choice:** The answer.
+**Reasoning:** Why this answer over the alternatives. Mention what was rejected.
+**Trade-offs:** What we give up by choosing this. What could make us revisit it.
+```
