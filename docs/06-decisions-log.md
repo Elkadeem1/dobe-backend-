@@ -295,7 +295,35 @@ check signature, exp, and audience.
 Substep 2.2 and 2.3 accept client_id as a temporary query parameter (with a TODO), 
 so the OAuth flow can be built and tested before JWT auth is wired in.
 ---
+---
 
+### #018 — Vault Write/Update via SECURITY DEFINER RPC Wrappers
+
+**Date:** 2026-05-25
+**Question:** FastAPI's OAuth callback must write Meta access tokens into Supabase 
+Vault, and the token-refresh job must update them. Supabase's native vault.create_secret 
+and vault.update_secret live in the `vault` schema, which is not exposed via PostgREST. 
+How does FastAPI write to Vault over the REST API?
+**Choice:** Two SECURITY DEFINER RPC wrappers in the `public` schema, mirroring the 
+existing `get_vault_secret` read wrapper:
+- `public.create_vault_secret(secret text, name text, description text) returns uuid` 
+  — wraps vault.create_secret, returns the new secret id.
+- `public.update_vault_secret(secret_id uuid, new_secret text) returns void` 
+  — wraps vault.update_secret.
+Both set `search_path = ''` (Decision #008), execute is revoked from public/anon/
+authenticated and granted to service_role only (Decision #011 pattern).
+**Reasoning:** Same constraint that produced get_vault_secret — the vault schema is 
+not reachable through PostgREST, so a public-schema wrapper is required. SECURITY 
+DEFINER lets the wrapper call into vault while the grant restricts who can invoke it. 
+FastAPI calls these as RPCs using the service role key. This keeps token plaintext 
+out of every table column (Fixed Rule: token plaintext never in any table) — only 
+the returned secret id is stored in platform_accounts.access_token_secret_id.
+**Trade-offs:** Two more functions to maintain. The wrappers are thin and have no 
+business logic, so the surface is minimal. Anyone with the service role can create/
+update secrets — acceptable because the service role is already fully privileged and 
+lives only in FastAPI env.
+**Verification:** Confirmed via pg_proc query — both functions are SECURITY DEFINER, 
+search_path='', service_role can execute, authenticated cannot.
 ## Template for New Decisions
 
 ```
