@@ -1,7 +1,9 @@
 """Supabase client for interacting with the PostgREST API."""
 
 import httpx
-from datetime import datetime
+from datetime import datetime, timezone
+from typing import Any, Dict, Optional
+from uuid import UUID
 
 from app.core.config import settings
 
@@ -54,6 +56,232 @@ class SupabaseClient:
                 error_body = response.text
                 raise httpx.HTTPStatusError(
                     f"Failed to insert oauth_state_nonce: {error_body}",
+                    request=response.request,
+                    response=response,
+                )
+
+    async def get_oauth_state_nonce(self, nonce: str) -> Optional[Dict[str, Any]]:
+        """Get an oauth_state_nonce row by nonce.
+
+        Args:
+            nonce: The nonce value to look up
+
+        Returns:
+            The nonce row as a dict, or None if not found
+
+        Raises:
+            httpx.HTTPStatusError: If the request fails
+        """
+        url = f"{self.base_url}/rest/v1/oauth_state_nonces"
+        params = {"nonce": f"eq.{nonce}", "select": "*"}
+
+        async with httpx.AsyncClient() as client:
+            response = await client.get(url, params=params, headers=self.headers)
+
+            if response.status_code != 200:
+                error_body = response.text
+                raise httpx.HTTPStatusError(
+                    f"Failed to get oauth_state_nonce: {error_body}",
+                    request=response.request,
+                    response=response,
+                )
+
+            rows = response.json()
+            return rows[0] if rows else None
+
+    async def mark_nonce_consumed(self, nonce: str) -> None:
+        """Mark an oauth_state_nonce as consumed by setting consumed_at to now().
+
+        Args:
+            nonce: The nonce value to mark consumed
+
+        Raises:
+            httpx.HTTPStatusError: If the request fails
+        """
+        url = f"{self.base_url}/rest/v1/oauth_state_nonces"
+        params = {"nonce": f"eq.{nonce}"}
+        payload = {"consumed_at": datetime.now(timezone.utc).isoformat()}
+
+        async with httpx.AsyncClient() as client:
+            response = await client.patch(
+                url, params=params, json=payload, headers=self.headers
+            )
+
+            if response.status_code not in (200, 204):
+                error_body = response.text
+                raise httpx.HTTPStatusError(
+                    f"Failed to mark nonce consumed: {error_body}",
+                    request=response.request,
+                    response=response,
+                )
+
+    async def create_vault_secret(
+        self, secret: str, name: str, description: str
+    ) -> UUID:
+        """Create a secret in Supabase Vault via the public.create_vault_secret RPC.
+
+        Args:
+            secret: The secret plaintext to store
+            name: The secret name (must be unique)
+            description: Human-readable description
+
+        Returns:
+            The UUID of the created secret
+
+        Raises:
+            httpx.HTTPStatusError: If the request fails
+        """
+        url = f"{self.base_url}/rest/v1/rpc/create_vault_secret"
+        payload = {"secret": secret, "name": name, "description": description}
+
+        async with httpx.AsyncClient() as client:
+            response = await client.post(url, json=payload, headers=self.headers)
+
+            if response.status_code != 200:
+                error_body = response.text
+                raise httpx.HTTPStatusError(
+                    f"Failed to create vault secret: {error_body}",
+                    request=response.request,
+                    response=response,
+                )
+
+            secret_id = response.json()
+            return UUID(secret_id)
+
+    async def upsert_platform_account(
+        self,
+        client_id: UUID,
+        platform: str,
+        external_account_id: str,
+        name: Optional[str],
+        access_token_secret_id: UUID,
+        token_expires_at: Optional[datetime],
+        scopes: list[str],
+    ) -> UUID:
+        """Upsert a platform_accounts row.
+
+        Uses the UNIQUE(platform, external_account_id) constraint for conflict
+        handling: on conflict, updates the existing row instead of inserting.
+
+        Args:
+            client_id: The client UUID
+            platform: 'facebook' or 'instagram'
+            external_account_id: The Meta page/account ID
+            name: The account name (nullable)
+            access_token_secret_id: UUID of the Vault secret holding the token
+            token_expires_at: When the token expires (nullable for non-expiring)
+            scopes: List of granted scopes
+
+        Returns:
+            The UUID of the upserted row
+
+        Raises:
+            httpx.HTTPStatusError: If the request fails
+        """
+        url = f"{self.base_url}/rest/v1/platform_accounts"
+        payload = {
+            "client_id": str(client_id),
+            "platform": platform,
+            "external_account_id": external_account_id,
+            "name": name,
+            "access_token_secret_id": str(access_token_secret_id),
+            "token_expires_at": token_expires_at.isoformat() if token_expires_at else None,
+            "scopes": scopes,
+            "status": "active",
+            "last_synced_at": datetime.now(timezone.utc).isoformat(),
+        }
+
+        # Use Prefer: resolution=merge-duplicates for upsert
+        headers = self.headers.copy()
+        headers["Prefer"] = "resolution=merge-duplicates,return=representation"
+
+        async with httpx.AsyncClient() as client:
+            response = await client.post(url, json=payload, headers=headers)
+
+            if response.status_code not in (200, 201):
+                error_body = response.text
+                raise httpx.HTTPStatusError(
+                    f"Failed to upsert platform_account: {error_body}",
+                    request=response.request,
+                    response=response,
+                )
+
+            row = response.json()
+            # Response is a list when using return=representation
+            if isinstance(row, list):
+                row = row[0]
+            return UUID(row["id"])
+
+    async def find_platform_account_by_external(
+        self, platform: str, external_account_id: str
+    ) -> Optional[Dict[str, Any]]:
+        """Find a platform_accounts row by platform and external_account_id.
+
+        Args:
+            platform: 'facebook' or 'instagram'
+            external_account_id: The Meta page/account ID
+
+        Returns:
+            The row as a dict, or None if not found
+
+        Raises:
+            httpx.HTTPStatusError: If the request fails
+        """
+        url = f"{self.base_url}/rest/v1/platform_accounts"
+        params = {
+            "platform": f"eq.{platform}",
+            "external_account_id": f"eq.{external_account_id}",
+            "select": "*",
+        }
+
+        async with httpx.AsyncClient() as client:
+            response = await client.get(url, params=params, headers=self.headers)
+
+            if response.status_code != 200:
+                error_body = response.text
+                raise httpx.HTTPStatusError(
+                    f"Failed to find platform_account: {error_body}",
+                    request=response.request,
+                    response=response,
+                )
+
+            rows = response.json()
+            return rows[0] if rows else None
+
+    async def create_linked_account(
+        self, client_id: UUID, facebook_account_id: UUID, instagram_account_id: UUID
+    ) -> None:
+        """Create a linked_accounts row linking a Facebook Page and Instagram account.
+
+        Handles conflict on the UNIQUE(facebook_account_id, instagram_account_id)
+        constraint gracefully by ignoring the error if the link already exists.
+
+        Args:
+            client_id: The client UUID
+            facebook_account_id: The platform_accounts.id for the FB Page
+            instagram_account_id: The platform_accounts.id for the IG account
+
+        Raises:
+            httpx.HTTPStatusError: If the request fails for reasons other than conflict
+        """
+        url = f"{self.base_url}/rest/v1/linked_accounts"
+        payload = {
+            "client_id": str(client_id),
+            "facebook_account_id": str(facebook_account_id),
+            "instagram_account_id": str(instagram_account_id),
+        }
+
+        headers = self.headers.copy()
+        headers["Prefer"] = "resolution=ignore-duplicates,return=minimal"
+
+        async with httpx.AsyncClient() as client:
+            response = await client.post(url, json=payload, headers=headers)
+
+            # 201 = created, 200 = duplicate ignored
+            if response.status_code not in (200, 201):
+                error_body = response.text
+                raise httpx.HTTPStatusError(
+                    f"Failed to create linked_account: {error_body}",
                     request=response.request,
                     response=response,
                 )
