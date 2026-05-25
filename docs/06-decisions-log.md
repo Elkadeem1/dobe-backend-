@@ -263,6 +263,39 @@ n8n never calls back into FastAPI. n8n never holds user session state. n8n never
 
 ---
 
+### #017 — User Authentication via Supabase Auth; FastAPI Verifies JWT Only
+
+**Date:** 2026-05-22
+**Question:** dobe has two distinct auth concerns — user login ("who is this 
+manager?") and Meta OAuth ("connect this manager's social accounts"). The plan 
+documents Meta OAuth as Step 2 but never explicitly stated how user login works. 
+How is user authentication handled, and what is FastAPI's role in it?
+**Choice:**
+- **User login/signup/session is handled by Supabase Auth**, used directly by the 
+  frontend. FastAPI does NOT build a login system, store passwords, or manage 
+  sessions.
+- **FastAPI's only auth responsibility is to verify the Supabase-issued JWT** on 
+  protected endpoints, using SUPABASE_JWT_SECRET, and resolve the authenticated 
+  client_id from it.
+- The verified client_id is the sole authority for data access (per Coding Rule #4 
+  on the FastAPI side). Query params and request body are never trusted for identity.
+- **Meta OAuth is entirely separate** from user login. It runs only after a user is 
+  authenticated, and it produces Meta access tokens (stored via Vault), not user 
+  sessions.
+**Reasoning:** The database schema already depends on Supabase Auth — RLS policies 
+use auth.uid() and there is a user_profiles table keyed to Supabase's auth users. 
+Rebuilding authentication in FastAPI would duplicate what Supabase Auth provides, 
+fight the existing RLS design, and add password-storage security burden for no 
+benefit. Supabase Auth issues standard JWTs that FastAPI can verify statelessly.
+**Trade-offs:** FastAPI depends on Supabase Auth being correctly configured on the 
+frontend. The frontend team must use Supabase Auth (not a custom login). JWT 
+verification logic in FastAPI must be implemented carefully (Coding Rule #20) — 
+check signature, exp, and audience.
+**Implementation note:** JWT verification is built in Substep 2.4. Until then, 
+Substep 2.2 and 2.3 accept client_id as a temporary query parameter (with a TODO), 
+so the OAuth flow can be built and tested before JWT auth is wired in.
+---
+
 ## Template for New Decisions
 
 ```
