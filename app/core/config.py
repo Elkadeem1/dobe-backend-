@@ -27,6 +27,21 @@ class Settings(BaseSettings):
     SUPABASE_URL: Optional[str] = Field(default=None)
     SUPABASE_SERVICE_ROLE_KEY: Optional[str] = Field(default=None)
     SUPABASE_JWT_SECRET: Optional[str] = Field(default=None)
+    SUPABASE_JWT_AUDIENCE: str = Field(default="authenticated")
+
+    @property
+    def supabase_jwks_url(self) -> Optional[str]:
+        """JWKS endpoint derived from SUPABASE_URL (Decision #019)."""
+        if not self.SUPABASE_URL:
+            return None
+        return f"{self.SUPABASE_URL.rstrip('/')}/auth/v1/.well-known/jwks.json"
+
+    @property
+    def supabase_jwt_issuer(self) -> Optional[str]:
+        """JWT issuer derived from SUPABASE_URL (Decision #019)."""
+        if not self.SUPABASE_URL:
+            return None
+        return f"{self.SUPABASE_URL.rstrip('/')}/auth/v1"
 
     # ===== Phase B — Meta OAuth + Webhooks =====
     META_APP_ID: Optional[str] = Field(default=None)

@@ -7,9 +7,10 @@ import uuid
 from datetime import datetime, timedelta, timezone
 from urllib.parse import urlencode
 
-from fastapi import APIRouter, HTTPException, Query
+from fastapi import APIRouter, Depends, HTTPException, Query
 from fastapi.responses import RedirectResponse
 
+from app.api.deps import get_current_client_id
 from app.core.config import settings
 from app.services.oauth_state import InvalidStateError, sign_state, verify_state
 from app.services.supabase_client import supabase_client
@@ -22,39 +23,23 @@ router = APIRouter(prefix="/auth/meta")
 
 @router.get("/initiate")
 async def initiate_meta_oauth(
-    # TODO: Replace with verified client_id from Supabase JWT after auth middleware is implemented
-    client_id: str = Query(..., description="Client UUID (temporary query param)"),
+    client_id: str = Depends(get_current_client_id),
 ):
     """Initiate Meta OAuth 2.0 flow.
 
     Generates a CSRF-protected state token, stores it in the database, and
-    redirects to Facebook's OAuth dialog.
-
-    Args:
-        client_id: The client UUID (TEMPORARY — will come from verified JWT later)
+    redirects to Facebook's OAuth dialog. The authenticated client_id is
+    resolved from the Supabase JWT (Decisions #017, #019).
 
     Returns:
         302 redirect to Facebook OAuth dialog
 
     Raises:
-        HTTPException: 400 if client_id is invalid, 500 on internal errors
+        HTTPException: 401 if the JWT is missing/invalid, 500 on internal errors
     """
     error_id = str(uuid.uuid4())
 
     try:
-        # Validate client_id is a valid UUID
-        try:
-            uuid.UUID(client_id)
-        except ValueError:
-            logger.warning(
-                "Invalid client_id format",
-                extra={"error_id": error_id, "client_id": client_id},
-            )
-            raise HTTPException(
-                status_code=400,
-                detail={"error": "invalid_client_id", "error_id": error_id},
-            )
-
         # Validate required config
         if not settings.META_APP_ID:
             logger.error(
@@ -182,9 +167,6 @@ async def meta_oauth_callback(
     This is the OAuth callback exception — it runs with service role privileges
     because it's a Meta-initiated callback (no user JWT present). The client_id
     is recovered from the verified state token.
-
-    TODO: After Substep 2.4, /initiate will derive client_id from a verified JWT
-    instead of a query param.
 
     Per docs/04-meta-api-contracts.md section 2.2:
     1. Verify state signature and expiration

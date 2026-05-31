@@ -46,20 +46,37 @@ def test_sign_and_verify_round_trip(mock_settings):
 
 
 def test_verify_rejects_tampered_signature(mock_settings):
-    """Test that verify_state rejects a token with a tampered signature."""
+    """Test that verify_state rejects a token with a tampered signature.
+
+    A 32-byte HMAC-SHA256 signature base64url-encodes to 43 unpadded chars
+    (43 * 6 = 258 bits), so the last char only meaningfully encodes 4 bits;
+    flipping it can leave the decoded bytes unchanged. To guarantee a real
+    change we decode the signature, flip a bit in the FIRST byte, and
+    re-encode — then assert the encoded form actually differs.
+    """
+    import base64
+
     client_id = "550e8400-e29b-41d4-a716-446655440000"
     nonce = "test-nonce-12345"
     exp = int(time.time()) + 600
 
-    # Sign a valid token
     token = sign_state(client_id=client_id, nonce=nonce, exp=exp)
+    payload_b64, signature_b64 = token.split(".")
 
-    # Tamper with the signature part (last character)
-    parts = token.split(".")
-    tampered_signature = parts[1][:-1] + ("X" if parts[1][-1] != "X" else "Y")
-    tampered_token = f"{parts[0]}.{tampered_signature}"
+    # base64url decode (pad to multiple of 4)
+    padded = signature_b64 + "=" * (-len(signature_b64) % 4)
+    sig_bytes = bytearray(base64.urlsafe_b64decode(padded))
+    sig_bytes[0] ^= 0x01  # flip lowest bit of first byte — guaranteed byte change
+    tampered_signature = (
+        base64.urlsafe_b64encode(bytes(sig_bytes)).rstrip(b"=").decode()
+    )
 
-    # Verify should reject
+    assert tampered_signature != signature_b64, (
+        "Tampering did not change the encoded signature — test setup is broken."
+    )
+
+    tampered_token = f"{payload_b64}.{tampered_signature}"
+
     with pytest.raises(InvalidStateError, match="signature mismatch"):
         verify_state(tampered_token)
 

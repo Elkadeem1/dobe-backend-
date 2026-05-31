@@ -248,6 +248,34 @@ class SupabaseClient:
             rows = response.json()
             return rows[0] if rows else None
 
+    async def get_client_id_for_user(self, user_id: str) -> Optional[str]:
+        """Look up user_profiles.client_id for the given auth user id.
+
+        Args:
+            user_id: The Supabase auth user id (JWT `sub` claim).
+
+        Returns:
+            The client_id as a string, or None if no profile exists.
+        """
+        url = f"{self.base_url}/rest/v1/user_profiles"
+        params = {"id": f"eq.{user_id}", "select": "client_id"}
+
+        async with httpx.AsyncClient() as client:
+            response = await client.get(url, params=params, headers=self.headers)
+
+            if response.status_code != 200:
+                error_body = response.text
+                raise httpx.HTTPStatusError(
+                    f"Failed to get user_profile: {error_body}",
+                    request=response.request,
+                    response=response,
+                )
+
+            rows = response.json()
+            if not rows:
+                return None
+            return rows[0].get("client_id")
+
     async def create_linked_account(
         self, client_id: UUID, facebook_account_id: UUID, instagram_account_id: UUID
     ) -> None:

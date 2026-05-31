@@ -12,7 +12,7 @@ They verify the callback logic, including:
 """
 
 import time
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from unittest.mock import AsyncMock, MagicMock, patch
 from uuid import UUID, uuid4
 
@@ -170,8 +170,8 @@ def test_callback_nonce_already_consumed(
     nonce_row = {
         "nonce": TEST_NONCE,
         "client_id": TEST_CLIENT_ID,
-        "expires_at": (datetime.utcnow() + timedelta(seconds=600)).isoformat() + "Z",
-        "consumed_at": datetime.utcnow().isoformat() + "Z",  # Already consumed
+        "expires_at": (datetime.now(timezone.utc) + timedelta(seconds=600)).isoformat(),
+        "consumed_at": datetime.now(timezone.utc).isoformat(),  # Already consumed
     }
     mock_supabase.get_oauth_state_nonce = AsyncMock(return_value=nonce_row)
 
@@ -193,7 +193,7 @@ def test_callback_nonce_expired(
     nonce_row = {
         "nonce": TEST_NONCE,
         "client_id": TEST_CLIENT_ID,
-        "expires_at": (datetime.utcnow() - timedelta(seconds=10)).isoformat() + "Z",  # Expired
+        "expires_at": (datetime.now(timezone.utc) - timedelta(seconds=10)).isoformat(),  # Expired
         "consumed_at": None,
     }
     mock_supabase.get_oauth_state_nonce = AsyncMock(return_value=nonce_row)
@@ -217,7 +217,7 @@ def test_callback_client_id_mismatch(
     nonce_row = {
         "nonce": TEST_NONCE,
         "client_id": different_client_id,  # Mismatch
-        "expires_at": (datetime.utcnow() + timedelta(seconds=600)).isoformat() + "Z",
+        "expires_at": (datetime.now(timezone.utc) + timedelta(seconds=600)).isoformat(),
         "consumed_at": None,
     }
     mock_supabase.get_oauth_state_nonce = AsyncMock(return_value=nonce_row)
@@ -246,7 +246,7 @@ def test_callback_happy_path_fb_only(
     nonce_row = {
         "nonce": TEST_NONCE,
         "client_id": TEST_CLIENT_ID,
-        "expires_at": (datetime.utcnow() + timedelta(seconds=600)).isoformat() + "Z",
+        "expires_at": (datetime.now(timezone.utc) + timedelta(seconds=600)).isoformat(),
         "consumed_at": None,
     }
     mock_supabase.get_oauth_state_nonce = AsyncMock(return_value=nonce_row)
@@ -331,7 +331,7 @@ def test_callback_happy_path_fb_plus_ig(
     nonce_row = {
         "nonce": TEST_NONCE,
         "client_id": TEST_CLIENT_ID,
-        "expires_at": (datetime.utcnow() + timedelta(seconds=600)).isoformat() + "Z",
+        "expires_at": (datetime.now(timezone.utc) + timedelta(seconds=600)).isoformat(),
         "consumed_at": None,
     }
     mock_supabase.get_oauth_state_nonce = AsyncMock(return_value=nonce_row)
