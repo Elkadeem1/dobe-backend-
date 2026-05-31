@@ -295,8 +295,6 @@ check signature, exp, and audience.
 Substep 2.2 and 2.3 accept client_id as a temporary query parameter (with a TODO), 
 so the OAuth flow can be built and tested before JWT auth is wired in.
 ---
----
-
 ### #018 — Vault Write/Update via SECURITY DEFINER RPC Wrappers
 
 **Date:** 2026-05-25
@@ -324,6 +322,44 @@ update secrets — acceptable because the service role is already fully privileg
 lives only in FastAPI env.
 **Verification:** Confirmed via pg_proc query — both functions are SECURITY DEFINER, 
 search_path='', service_role can execute, authenticated cannot.
+
+---
+
+### #019 — Supabase JWT Verification Uses ES256 + JWKS, Not HS256 Shared Secret
+
+**Date:** 2026-05-31
+**Question:** Substep 2.4 needs FastAPI to verify the Supabase-issued JWT. The 
+plan and env assumed a single HS256 shared secret (SUPABASE_JWT_SECRET). On 
+inspecting a real token from this project, the JWT header is alg=ES256 (asymmetric 
+ECC P-256) with a kid, and Supabase exposes a JWKS endpoint. How should FastAPI 
+verify these tokens?
+**Choice:** Verify using ES256 + JWKS, not an HS256 shared secret.
+- Fetch the public keys from `<SUPABASE_URL>/auth/v1/.well-known/jwks.json`.
+- Match the token header's `kid` to the corresponding JWK.
+- Verify the signature with the EC public key (ES256).
+- Validate claims: `aud` must equal "authenticated", `exp` must be in the future, 
+  `iss` must equal `<SUPABASE_URL>/auth/v1`.
+- The verified `sub` claim is the Supabase auth user id. FastAPI resolves the 
+  client_id by looking up `user_profiles` where `id = sub`.
+- Cache the JWKS in memory with a periodic refresh (keys rotate rarely); on a kid 
+  miss, refetch once before rejecting.
+**Reasoning:** Supabase now issues asymmetric (ES256) signing keys by default. There 
+is no symmetric secret that can verify these tokens — verification requires the public 
+key from JWKS. Asymmetric verification is also better security: the backend only ever 
+holds public keys, never a secret that could itself mint tokens. The HS256 + 
+SUPABASE_JWT_SECRET approach assumed by earlier docs would simply fail against these 
+tokens.
+**Trade-offs:** FastAPI must fetch and cache JWKS (one extra startup/runtime 
+dependency on the Supabase auth endpoint). Slightly more code than verifying with a 
+static secret. Key rotation must be handled by refetching JWKS on an unknown kid. All 
+acceptable and standard.
+**Supersedes / modifies:**
+- The SUPABASE_JWT_SECRET env var is no longer used for verification. It can be kept 
+  for any future legacy need or removed. A new config value, the JWKS URL (derivable 
+  from SUPABASE_URL), is used instead.
+- Updates Decision #017's implementation note (JWT verification mechanism) and 
+  Coding Rule #20 (the crypto path for JWT is ES256/JWKS).
+--- 
 ## Template for New Decisions
 
 ```
