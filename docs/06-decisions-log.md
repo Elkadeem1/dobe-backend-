@@ -359,6 +359,19 @@ acceptable and standard.
   from SUPABASE_URL), is used instead.
 - Updates Decision #017's implementation note (JWT verification mechanism) and 
   Coding Rule #20 (the crypto path for JWT is ES256/JWKS).
+
+  ---
+
+### Open Item — OAuth Redirect URLs Are Placeholders Pending Frontend
+
+**Date:** 2026-05-31
+**Status:** OPEN — not blocking, must resolve before production.
+OAUTH_SUCCESS_REDIRECT_URL and OAUTH_FAILURE_REDIRECT_URL currently point to 
+http://localhost:8000/health (a placeholder used during OAuth testing). The real 
+values are frontend pages (e.g. https://<frontend>/oauth/success and /oauth/failure) 
+that do not exist yet. When the frontend OAuth result pages are built, update both 
+env vars in .env and in the deployment environment. No code change needed — these 
+are pure config.
 --- 
 ## Template for New Decisions
 

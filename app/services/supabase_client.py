@@ -212,42 +212,6 @@ class SupabaseClient:
                 row = row[0]
             return UUID(row["id"])
 
-    async def find_platform_account_by_external(
-        self, platform: str, external_account_id: str
-    ) -> Optional[Dict[str, Any]]:
-        """Find a platform_accounts row by platform and external_account_id.
-
-        Args:
-            platform: 'facebook' or 'instagram'
-            external_account_id: The Meta page/account ID
-
-        Returns:
-            The row as a dict, or None if not found
-
-        Raises:
-            httpx.HTTPStatusError: If the request fails
-        """
-        url = f"{self.base_url}/rest/v1/platform_accounts"
-        params = {
-            "platform": f"eq.{platform}",
-            "external_account_id": f"eq.{external_account_id}",
-            "select": "*",
-        }
-
-        async with httpx.AsyncClient() as client:
-            response = await client.get(url, params=params, headers=self.headers)
-
-            if response.status_code != 200:
-                error_body = response.text
-                raise httpx.HTTPStatusError(
-                    f"Failed to find platform_account: {error_body}",
-                    request=response.request,
-                    response=response,
-                )
-
-            rows = response.json()
-            return rows[0] if rows else None
-
     async def get_client_id_for_user(self, user_id: str) -> Optional[str]:
         """Look up user_profiles.client_id for the given auth user id.
 
