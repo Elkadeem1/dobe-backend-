@@ -212,6 +212,44 @@ class SupabaseClient:
                 row = row[0]
             return UUID(row["id"])
 
+    async def insert_webhook_event(
+        self,
+        platform: str,
+        payload: dict,
+        signature: str | None,
+    ) -> None:
+        """Insert a raw webhook event into the webhook_events table.
+
+        Only platform, payload, and signature are sent. id and received_at
+        take their DB defaults; platform_account_id and client_id stay NULL —
+        n8n resolves them downstream (the receiver stays dumb, Rule #5).
+
+        Args:
+            platform: 'facebook' or 'instagram'
+            payload: The raw webhook payload (stored as jsonb)
+            signature: The X-Hub-Signature-256 header value, if present
+
+        Raises:
+            httpx.HTTPStatusError: If the request fails
+        """
+        url = f"{self.base_url}/rest/v1/webhook_events"
+        body = {
+            "platform": platform,
+            "payload": payload,
+            "signature": signature,
+        }
+
+        async with httpx.AsyncClient() as client:
+            response = await client.post(url, json=body, headers=self.headers)
+
+            if response.status_code not in (200, 201):
+                error_body = response.text
+                raise httpx.HTTPStatusError(
+                    f"Failed to insert webhook_event: {error_body}",
+                    request=response.request,
+                    response=response,
+                )
+
     async def get_client_id_for_user(self, user_id: str) -> Optional[str]:
         """Look up user_profiles.client_id for the given auth user id.
 
