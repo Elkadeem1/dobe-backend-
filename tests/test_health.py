@@ -16,3 +16,14 @@ def test_health_check():
     assert "env" in data
     assert data["status"] == "ok"
     assert data["env"] in ["development", "production"]
+
+
+def test_webhooks_route_mounted():
+    """Smoke test: /webhooks/meta is registered on the real app.
+
+    No params → 403 from the route handler; a 404 would mean the router
+    isn't mounted.
+    """
+    response = client.get("/webhooks/meta")
+
+    assert response.status_code == 403

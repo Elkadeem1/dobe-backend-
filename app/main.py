@@ -4,7 +4,7 @@ from fastapi import FastAPI
 
 from app.core.config import settings
 from app.core.logging import setup_logging
-from app.routers import auth_meta, health
+from app.routers import auth_meta, health, webhooks_meta
 
 
 @asynccontextmanager
@@ -26,3 +26,4 @@ app = FastAPI(
 # Register routers
 app.include_router(health.router, tags=["health"])
 app.include_router(auth_meta.router, tags=["auth"])
+app.include_router(webhooks_meta.router, tags=["webhooks"])
