@@ -360,7 +360,66 @@ acceptable and standard.
 - Updates Decision #017's implementation note (JWT verification mechanism) and 
   Coding Rule #20 (the crypto path for JWT is ES256/JWKS).
 
-  ---
+---
+  
+### #020 — Meta App in Dev Mode with Standard Access (no App Review for MVP)
+
+**Date:** 2026-06-08
+**Question:** The 9 advanced Meta scopes (pages_*, instagram_*, business_management) 
+need to be enabled on the Meta App. Do we go through full App Review to access them, 
+or rely on Dev Mode + Standard Access for MVP testing?
+**Choice:** Dev Mode + Standard Access for the MVP. No App Review submission.
+**Reasoning:** Per Meta's documentation, Business apps in Development Mode have 
+access to all permissions and features automatically, restricted to users with a 
+role on the app (Administrator, Developer, Tester, Analytics User). Standard Access 
+is the default tier and works for all permissions as long as the app only serves 
+accounts owned/managed by app-role users. For the dobe-MVP single-client test, the 
+operator's own account (admin role) connecting their own FB Page and IG Business 
+account satisfies this constraint entirely. App Review is required only when 
+serving non-role users in Live mode at scale.
+**Trade-offs:** The app cannot onboard non-tester clients until it's submitted for 
+App Review and switched to Live mode. This is acceptable for Phase 1 (single real 
+client = the operator). App Review must be planned before Phase 2 broader rollout.
+**Verified end-to-end:** OAuth flow tested live on 2026-06-08 with the operator's 
+account. All 9 scopes accepted by Meta. platform_accounts has 2 rows (FB + IG), 
+linked_accounts has 1 row, both tokens stored in Vault, no plaintext in any table 
+column.
+
+---
+
+### #021 — Meta App Rebuilt with Correct Use Cases (supersedes original dobe-dev)
+
+**Date:** 2026-06-08
+**Question:** The original Meta App (dobe-dev, App ID 1279774527685735) had 
+"Facebook Login for Business" use case configured, but Meta's OAuth dialog rejected 
+all 9 of our scopes as "Invalid Scopes" — they were not registered against the app. 
+"Facebook Login for Business" only provides user-level permissions (email, 
+public_profile); page and Instagram permissions come from separate use cases.
+**Choice:** Create a new Meta App (dobe-dev-business, App ID 1032648029447770) with 
+three use cases:
+- "Manage everything on your Page" (Page management)
+- "Manage messaging and content on Instagram" — IMPORTANT: under this use case, 
+  choose "API setup with Facebook Login" (NOT "Instagram Login"), because our code 
+  uses the Facebook Login path (GET /me/accounts → instagram_business_account)
+- "Engage with customers on Messenger from Meta" (for pages_messaging)
+**Reasoning:** Meta's "use cases" system in the dashboard determines which 
+permissions an app is allowed to request. Without the right use cases, even Standard 
+Access cannot grant the scopes. The original app was missing all three. Recreating 
+the app with the correct use cases was faster than navigating use case migration on 
+the existing app.
+**Trade-offs:** New App ID and App Secret had to be written to FastAPI .env. The 
+old dobe-dev app is now unused; can be deleted after a grace period to confirm 
+nothing depends on it. Decision #016's Meta-App-related references continue to 
+apply; only the app identity changed.
+**Gotcha worth remembering:** "Manage messaging and content on Instagram" use case 
+has TWO setup options inside it — "API setup with Instagram Login" gives 
+instagram_business_* permissions (incompatible with our Facebook-Login code path), 
+while "API setup with Facebook Login" gives instagram_basic, instagram_manage_*, 
+which is what dobe needs.
+**Verified:** All 9 scopes accepted on first OAuth attempt with the new app. 
+platform_accounts populated correctly.
+
+---
 
 ### Open Item — OAuth Redirect URLs Are Placeholders Pending Frontend
 
