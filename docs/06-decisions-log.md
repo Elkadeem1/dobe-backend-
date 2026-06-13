@@ -421,6 +421,43 @@ platform_accounts populated correctly.
 
 ---
 
+### #022 — Real-Time Webhooks Require Live Mode + Advanced Access (Dev Mode limitation)
+
+**Date:** 2026-06-13
+**Question:** The webhook receiver (Step 3) is code-complete and verified — 
+Meta's "Test" button delivers a POST that is signature-verified and staged in 
+webhook_events successfully. But a REAL comment on the connected Page produces 
+no webhook delivery at all (nothing in the logs). Why, and what does it mean 
+for the build?
+**Finding:** This is a Meta platform limitation, NOT a bug in our code. In 
+Development Mode, Meta does not fire real-time webhook events for real user 
+actions — only the dashboard "Test" button delivers sample payloads. Confirmed 
+via Meta Developer Community: real webhook notifications only work once the app 
+is in Live mode with Advanced Access (which requires App Review + Business 
+Verification). This holds even for Tester/Developer accounts that own the Page.
+**Choice:** Proceed with the build using a hybrid approach (does not block on 
+App Review):
+- Step 4 (n8n collection) is built and tested against the real-structured 
+  payloads produced by the Test button, staged in webhook_events.
+- For real comment data during development, add a Graph API polling fallback 
+  in n8n (GET /<page_id>/feed every N seconds), which DOES work in Dev Mode 
+  with Standard Access.
+- App Review preparation runs in parallel. Once approved and the app is Live, 
+  the receiver works unchanged — only the polling fallback is removed.
+**Reasoning:** Our webhook receiver is verified correct (live curl + Test 
+button both succeed). Blocking the entire build on an indeterminate App Review 
+wait would stall Steps 4–8. Polling is a well-understood dev-time substitute; 
+the webhook path stays the production design (Decision #004 unchanged).
+**Trade-offs:** Two ingestion paths exist temporarily (webhook + polling). 
+Polling has higher latency and consumes rate limits, acceptable for a 
+single-Page dev test. Must remember to disable polling once webhooks are live 
+to avoid duplicate ingestion (the interactions dedup on external IDs already 
+protects against this — Rule #4).
+**Status of Step 3:** Code-complete and verified. The "real comment → DB" 
+acceptance criterion is deferred to post-App-Review; all other criteria pass.
+
+---
+
 ### Open Item — OAuth Redirect URLs Are Placeholders Pending Frontend
 
 **Date:** 2026-05-31
