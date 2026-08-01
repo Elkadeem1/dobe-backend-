@@ -572,6 +572,163 @@ it becomes a real gap.
 
 ---
 
+### #028 — n8n instance migrated (new host)
+
+**Date:** 2026-06-15
+**Context:** The original n8n instance (Easypanel, muslim-host.com,
+`https://dobe.n8n.muslim-host.com/`) was lost — account/access no longer
+available. All Step 4 work done there (dobe_config, credentials, poller
+skeleton from 4.1a) is gone with it.
+**Decision:** New n8n instance provisioned at
+`https://n8n.srv1141109.hstgr.cloud/`. This is the new canonical n8n base URL,
+replacing the one in dobe-context-handoff.md and 04-meta-api-contracts.md §0.
+**Impact:** Step 4 substeps 4.0 and 4.1a must be redone from scratch on the new
+instance — nothing carries over (config, credentials, or workflow nodes).
+4.1b (in progress on the old instance) also restarts from zero.
+**Follow-up:** Update the "Base URLs" table in 04-meta-api-contracts.md §0 and
+the n8n references in dobe-context-handoff.md to the new URL.
+
+---
+
+### #029 — Customer upsert split into get_or_create + bump (idempotency fix)
+
+**Date:** 2026-07-18
+**Context:** The original single `upsert_customer` RPC (010_mvp_helpers.sql
+rev 1) did insert-or-bump atomically in one call. This made total_interactions
+increment on every call, including calls where the underlying interaction
+turned out to be a duplicate (Meta retry, or poller/webhook overlap once Live)
+— breaking idempotency at the aggregate level even though the interactions
+table itself stayed correctly deduped (Rule #4).
+**Decision:** Split into two SECURITY DEFINER RPCs:
+- `get_or_create_customer(client_id, platform, external_user_id, name,
+  username)` — upserts the customer row, never touches total_interactions or
+  the interaction timestamps. Safe to call unconditionally, any number of
+  times, with no side effect on the counters. Uses coalesce on name/username
+  so a null `from` (Meta sometimes omits it — see 4.1b) never overwrites a
+  known name.
+- `bump_customer_interaction(customer_id, interaction_at)` — the only function
+  that increments total_interactions and updates
+  first_interaction_at/last_interaction_at (NULL-safe via coalesce/greatest).
+Collection workflow contract: call get_or_create_customer unconditionally when
+resolving the customer for an event, but only call bump_customer_interaction
+AFTER confirming the interactions insert actually created a new row (i.e. the
+PostgREST response for the ignore-duplicates insert returned a representation,
+not an empty result). A duplicate interaction must never trigger a bump, and
+per the same logic must never be chained into Analysis (Step 5) either —
+avoiding both a wrong counter and a wasted Gemini call on content already
+analyzed.
+`recompute_customer_risk(customer_id)` is unchanged from the original design —
+it recomputes purely from `analyses`/`interactions` state, so it's naturally
+idempotent regardless of how many times it's called.
+Both new functions plus recompute_customer_risk are `public` schema (not
+`private` — Decision #007 doesn't apply, these are RPC-callable helpers, not
+RLS predicates), `search_path=''`, execute revoked from
+public/anon/authenticated, granted to service_role only — same pattern as
+`create_vault_secret` (#018).
+**Verified:** search_path pinning confirmed via `unnest(proconfig)` (the naive
+`proconfig @> array['search_path=']` check gives a false negative because
+Postgres stores an empty search_path as `search_path=""` with quotes — a
+verification-query gotcha, not a function defect). Live test: calling
+get_or_create_customer twice with identical input returns the same id, creates
+no duplicate row, and leaves total_interactions untouched; a subsequent single
+bump_customer_interaction call correctly sets the counter to 1 and populates
+both timestamps.
+**Trade-offs:** Two RPC calls instead of one per event in the Collection
+workflow (negligible latency), and the workflow now carries explicit
+"only bump if the interaction insert was new" logic instead of it being
+implicit inside one atomic call. Worth it — the alternative silently
+overcounts on any retry or overlap.
+
+---
+### #030 — n8n retired; all AI orchestration and collection move into FastAPI
+
+**Date:** 2026-07-18 (or actual date)
+**Question:** Decision #016 split the architecture so n8n owns all AI
+orchestration and data collection (Poller, Collection, Analysis, Chatbot
+workflows), while FastAPI owns security/auth/webhooks only. With Poller and
+Collection now built and verified in n8n (Step 4, using the get_or_create_
+customer / bump_customer_interaction / recompute_customer_risk RPCs from
+Decision #029), should the remaining workflows (Analysis, Chatbot) continue in
+n8n, or should the whole orchestration layer move into FastAPI?
+**Choice:** Move everything. n8n's role in dobe-MVP ends. All four workflows
+(Poller, Collection, Analysis, Chatbot) are reimplemented as FastAPI background
+jobs / internal modules, calling the same Supabase tables and RPCs the n8n
+workflows already called. n8n instance and its workflows are not deleted
+immediately but are no longer part of the production path; n8n may be
+revisited later for unrelated experimentation, not as part of dobe-MVP's
+pipeline.
+**Reasoning:** Performance and long-term scalability. Running orchestration as
+native async Python inside the same runtime as the rest of the backend removes
+the n8n-to-Supabase HTTP hop for every step, removes n8n as an operational
+dependency (already proven fragile — see #028, where the entire prior n8n
+instance was lost with no warning), and lets the collection/analysis pipeline
+scale using the same tooling (async, connection pooling, proper testing) as
+the rest of the codebase instead of a separate workflow-engine surface. This
+also fulfills the "future consideration" already flagged in the original
+project handoff: replacing n8n with a pure FastAPI background worker using a
+Postgres-as-queue pattern.
+**What carries over unchanged:** The database-level contracts do NOT change.
+`get_or_create_customer`, `bump_customer_interaction`, `recompute_customer_risk`
+(#029), `get_vault_secret` (#026), the Vault secret naming convention (#025),
+the webhook-envelope shape written into `webhook_events` (#023), and every
+table/RLS/idempotency contract in `02-database-schema.md` all stay exactly as
+they are. What changes is only WHO calls them — Python function calls and
+direct asyncpg/httpx-to-PostgREST calls from FastAPI, instead of n8n HTTP
+Request nodes.
+**Poller stays temporary and still required.** Decision #022's finding is
+unchanged: Meta does not deliver real-time webhooks in Development Mode. The
+Poller (now a FastAPI background job) remains necessary until the app
+completes App Review and goes Live with Advanced Access. At that point the
+Poller job is disabled — not rewritten — and the existing FastAPI webhook
+receiver (Step 3, already production-ready) becomes the sole ingestion path,
+feeding the same Collection logic unchanged.
+**Rejected alternative:** Keep Analysis/Chatbot in n8n and only move
+Poller/Collection. Rejected to avoid a permanent split-brain architecture
+where half the pipeline is Python and half is n8n workflows, doubling the
+operational surface and the "which layer does X live in" cognitive overhead
+for no long-term benefit, given n8n's role was already ending.
+**Trade-offs:** Loses n8n's visual workflow debugging/execution-history UI —
+mitigated by proper structured logging and tests in FastAPI (already the
+project's standard, per Rule #11 and Rule #20/#21 discipline). Larger FastAPI
+codebase and background-job surface to maintain. All Step 4 substep numbering
+(4.1a–4.2h) is retired in favor of new FastAPI-side substeps; the *logic*
+already verified in n8n (envelope shapes, dedup ordering, RPC contracts) is
+preserved as the spec for the reimplementation, not thrown away.
+**Supersedes:** Decision #016's "n8n owns AI orchestration" clause. The
+FastAPI/n8n boundary rules in Coding Rule #19 are now moot for this project
+(no more n8n in the loop) but the underlying principle — collection/analysis
+never blocks the webhook receiver's <1s response, staged async via
+webhook_events — is preserved inside FastAPI via background jobs, not request-time
+processing.
+
+---
+
+### #031 — Background job scheduling via APScheduler (in-process)
+
+**Date:** 2026-08-01
+**Question:** How are FastAPI background jobs (Poller, Collection, token
+refresh, Analysis chaining) scheduled — APScheduler or a plain asyncio loop?
+**Choice:** APScheduler (AsyncIOScheduler), started/stopped in the FastAPI
+lifespan, running in-process.
+**Reasoning:** max_instances=1 gives overlap protection out of the box (a
+slow poll cycle skips the next tick with a logged warning instead of
+stacking); per-job pause/resume matches the plan to disable the Poller after
+App Review (Decision #022) without touching other jobs; scheduler events
+(executed/failed/missed) hook into structured logging (Rule #11) in one
+place. The scheduler serves ALL jobs — the temporary Poller plus the
+permanent Collection and token-refresh jobs — not the Poller alone. A plain
+asyncio loop would require hand-writing overlap protection, crash-proof
+exception handling, and pause/resume for each job.
+**Rejected:** plain asyncio while-True loop (zero deps, but re-implements
+scheduler features by hand); Celery/Redis (overkill, new infra dependency).
+**Trade-offs:** one added dependency (apscheduler, pure Python). Jobs run
+in-process — if FastAPI ever runs multiple uvicorn workers/instances, jobs
+would duplicate. Current deployment is single process; the first scaling
+step is a dedicated worker process (same codebase, separate entry point
+registering the scheduler), never running the scheduler in multiple
+instances. Revisit at multi-worker scaling.
+---
+
 
 ### Open Item — OAuth Redirect URLs Are Placeholders Pending Frontend
 
