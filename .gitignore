@@ -58,3 +58,5 @@ dmypy.json
 
 # Logs
 *.log
+
+AUDIT-2026-08-01.md

@@ -455,8 +455,123 @@ to avoid duplicate ingestion (the interactions dedup on external IDs already
 protects against this — Rule #4).
 **Status of Step 3:** Code-complete and verified. The "real comment → DB" 
 acceptance criterion is deferred to post-App-Review; all other criteria pass.
+**Polling capability matrix (Dev Mode, Standard Access, verified 2026-06-13):**
+- FB comments (/feed): works
+- FB DMs (/conversations): works
+- IG comments (/{media}/comments): works
+- IG DMs (/conversations?platform=instagram): BLOCKED — error (#3) 
+  "Application does not have the capability". Requires Advanced Access 
+  (App Review). IG DM ingestion is deferred to post-App-Review; the other 
+  three sources cover MVP development and testing.
+---
+
+### #023 — Polling-Stager Design (Path C — dev-time ingestion)
+
+**Date:** 2026-06-14
+**Question:** Given Decision #022 (real-time webhooks don't fire in Dev Mode),
+how does real comment/DM data reach the pipeline during development without
+diverging from the production webhook design?
+**Choice:** A separate n8n "poller" workflow fetches from the Graph API, maps each
+item into a Meta-webhook-shaped envelope ({object, entry:[{changes:[{field,
+value}]}]}), and inserts into webhook_events — the same staging table the FastAPI
+webhook receiver writes to. The collection workflow (Step 4) stays a blind
+consumer of webhook_events and never knows the source. The poller uses
+platform_accounts.last_synced_at as a per-account high-water mark, updated on every
+poll, to avoid re-fetching. Dedup relies on external IDs at upsert time (Rule #4).
+When the app goes Live and webhooks fire, the poller workflow is simply disabled —
+no rework, no schema change.
+**Reasoning:** Keeps the production path (webhook → webhook_events → collection)
+intact and gives real dev data now. The collection workflow has one input contract,
+not two. last_synced_at already exists in the schema and is otherwise unused.
+**Rejected:** (A) collection reads webhook_events only — too little dev data;
+(B) collection polls Graph directly — diverges from the production design and gives
+the collection two payload shapes; a new `source` column on webhook_events — would
+violate forward-only migration discipline (Rule #14) with no real need, dedup on
+external IDs is sufficient. If audit-by-source is ever needed, add it via a proper
+decision + additive migration.
+**Trade-offs:** Two ingestion paths exist temporarily (must disable polling once
+webhooks are Live to avoid redundant staging — external-ID dedup protects against
+duplicates regardless). The Graph→webhook mapping is hand-written per source and
+must track Meta payload shapes. Acceptable for single-Page dev.
 
 ---
+
+### #024 — n8n ↔ Supabase via Direct PostgREST (HTTP Request node)
+
+**Date:** 2026-06-14
+**Question:** Should n8n workflows talk to Supabase through the native n8n Supabase
+node or via the HTTP Request node calling PostgREST directly?
+**Choice:** HTTP Request node calling PostgREST directly.
+**Reasoning:** The native Supabase node is row-oriented (Create/Get/Update/Delete)
+and has no RPC operation. n8n needs (1) RPC calls — get_vault_secret to fetch Page
+tokens from Vault — and (2) explicit on-conflict upserts (Prefer:
+resolution=merge-duplicates + ?on_conflict=...) for idempotency in
+posts/customers/interactions. HTTP Request gives both via one mechanism with full
+control. It also mirrors the FastAPI side, which already uses a thin PostgREST
+client. The Supabase service role key lives in n8n Credentials only (Header Auth:
+apikey + Authorization: Bearer) — never in dobe_config, never hardcoded
+(Rules #12, #18).
+**Rejected:** native Supabase node (no RPC; upsert on-conflict is hidden/fragile).
+**Trade-offs:** Slightly more verbose node config (headers + URL per call) vs the
+node's UI. Acceptable — it's a fixed pattern reused across all n8n→Supabase calls.
+
+---
+
+### #025 — Vault secret naming convention (ACTUAL, supersedes schema)
+**Date:** 2026-06-15
+**Status:** Confirmed (discovered during 4.1a)
+**Context:** 02-database-schema.md documents Vault secret names as
+`platform_account_<id>` (the platform_accounts UUID). The poller's
+get_vault_secret call failed to find the secret under that name.
+**Finding:** Step 2 (OAuth) actually stores secrets as
+`platform_account_<platform>_<external_account_id>`.
+Verified in vault.secrets:
+- `platform_account_fb_1062619263604141`
+- `platform_account_ig_17841416891740647`
+**Decision:** The real convention is
+`platform_account_<platform>_<external_account_id>`. Schema doc is wrong
+and must be corrected. Any code resolving a Page/IG token builds the name
+this way — NOT from the platform_accounts UUID.
+**Impacts:** 4.1c (IG poller, `ig_` prefix), Step 8, any future token reads.
+**Follow-up:** Fix the naming line in 02-database-schema.md.
+
+---
+
+### #026 — get_vault_secret signature + response handling
+**Date:** 2026-06-15
+**Status:** Confirmed (4.1a)
+**Context:** #024 mandates reading tokens via the get_vault_secret RPC over
+PostgREST. Exact arg name/type and response shape were unknown.
+**Findings:**
+- Signature: `public.get_vault_secret(secret_name text)` — takes the secret
+  NAME (text), not an id/uuid.
+- PostgREST RPC body: `{ "secret_name": "<name>" }`.
+- The RPC returns a bare scalar (the token string), NOT JSON. The n8n HTTP
+  node must use Response Format = Text, output field `token`. Downstream
+  reference is `{{ $json.token }}`, not `{{ $json }}`.
+**Decision:** All n8n nodes fetching tokens follow this exact pattern
+(name-based arg, Text response, `token` field).
+**Impacts:** 4.1b, 4.1c, any workflow reading Vault secrets.
+
+---
+
+### #027 — Poller test-mode time window (TEMPORARY)
+**Date:** 2026-06-15
+**Status:** Temporary — must revert before Live
+**Context:** The FB feed `since` param filters POSTS by their created time.
+During 4.1a testing, the proper `last_synced_at`-based window returned no
+posts (page had only old posts), making end-to-end testing impossible.
+**Decision:** `since` is hardcoded to a fixed 7-day lookback
+(`Math.floor((Date.now() - 7*86400000)/1000)`) FOR TESTING ONLY.
+**Follow-up (REQUIRED before Live):** Revert `since` to the per-account
+`last_synced_at` high-water-mark logic (#023). Tracked as open item.
+**Known limitation (separate):** `since` on /feed filters by post time, so
+new comments on OLD posts are missed. Acceptable for the dev poller; the
+dedup-at-upsert model (#023/Rule #4) tolerates re-fetch overlap. Revisit if
+it becomes a real gap.
+
+---
+
 
 ### Open Item — OAuth Redirect URLs Are Placeholders Pending Frontend
 
