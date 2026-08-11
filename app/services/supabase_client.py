@@ -9,7 +9,11 @@ from app.core.config import settings
 
 
 class SupabaseClient:
-    """Thin async client for Supabase PostgREST API using httpx."""
+    """Thin async client for Supabase PostgREST API using httpx.
+
+    All methods share one pooled httpx.AsyncClient, created lazily on first
+    use and closed via aclose() in the app lifespan shutdown.
+    """
 
     def __init__(self):
         if not settings.SUPABASE_URL:
@@ -25,6 +29,19 @@ class SupabaseClient:
             "Content-Type": "application/json",
             "Prefer": "return=minimal",
         }
+        self._client: Optional[httpx.AsyncClient] = None
+
+    def _get_client(self) -> httpx.AsyncClient:
+        """Return the shared AsyncClient, creating it on first use."""
+        if self._client is None:
+            self._client = httpx.AsyncClient()
+        return self._client
+
+    async def aclose(self) -> None:
+        """Close the shared AsyncClient. Safe to call when never used."""
+        client, self._client = self._client, None
+        if client is not None:
+            await client.aclose()
 
     async def insert_oauth_state_nonce(
         self,
@@ -49,16 +66,15 @@ class SupabaseClient:
             "expires_at": expires_at.isoformat(),
         }
 
-        async with httpx.AsyncClient() as client:
-            response = await client.post(url, json=payload, headers=self.headers)
+        response = await self._get_client().post(url, json=payload, headers=self.headers)
 
-            if response.status_code not in (200, 201):
-                error_body = response.text
-                raise httpx.HTTPStatusError(
-                    f"Failed to insert oauth_state_nonce: {error_body}",
-                    request=response.request,
-                    response=response,
-                )
+        if response.status_code not in (200, 201):
+            error_body = response.text
+            raise httpx.HTTPStatusError(
+                f"Failed to insert oauth_state_nonce: {error_body}",
+                request=response.request,
+                response=response,
+            )
 
     async def get_oauth_state_nonce(self, nonce: str) -> Optional[Dict[str, Any]]:
         """Get an oauth_state_nonce row by nonce.
@@ -75,19 +91,18 @@ class SupabaseClient:
         url = f"{self.base_url}/rest/v1/oauth_state_nonces"
         params = {"nonce": f"eq.{nonce}", "select": "*"}
 
-        async with httpx.AsyncClient() as client:
-            response = await client.get(url, params=params, headers=self.headers)
+        response = await self._get_client().get(url, params=params, headers=self.headers)
 
-            if response.status_code != 200:
-                error_body = response.text
-                raise httpx.HTTPStatusError(
-                    f"Failed to get oauth_state_nonce: {error_body}",
-                    request=response.request,
-                    response=response,
-                )
+        if response.status_code != 200:
+            error_body = response.text
+            raise httpx.HTTPStatusError(
+                f"Failed to get oauth_state_nonce: {error_body}",
+                request=response.request,
+                response=response,
+            )
 
-            rows = response.json()
-            return rows[0] if rows else None
+        rows = response.json()
+        return rows[0] if rows else None
 
     async def mark_nonce_consumed(self, nonce: str) -> None:
         """Mark an oauth_state_nonce as consumed by setting consumed_at to now().
@@ -102,18 +117,17 @@ class SupabaseClient:
         params = {"nonce": f"eq.{nonce}"}
         payload = {"consumed_at": datetime.now(timezone.utc).isoformat()}
 
-        async with httpx.AsyncClient() as client:
-            response = await client.patch(
-                url, params=params, json=payload, headers=self.headers
-            )
+        response = await self._get_client().patch(
+            url, params=params, json=payload, headers=self.headers
+        )
 
-            if response.status_code not in (200, 204):
-                error_body = response.text
-                raise httpx.HTTPStatusError(
-                    f"Failed to mark nonce consumed: {error_body}",
-                    request=response.request,
-                    response=response,
-                )
+        if response.status_code not in (200, 204):
+            error_body = response.text
+            raise httpx.HTTPStatusError(
+                f"Failed to mark nonce consumed: {error_body}",
+                request=response.request,
+                response=response,
+            )
 
     async def create_vault_secret(
         self, secret: str, name: str, description: str
@@ -134,19 +148,18 @@ class SupabaseClient:
         url = f"{self.base_url}/rest/v1/rpc/create_vault_secret"
         payload = {"secret": secret, "name": name, "description": description}
 
-        async with httpx.AsyncClient() as client:
-            response = await client.post(url, json=payload, headers=self.headers)
+        response = await self._get_client().post(url, json=payload, headers=self.headers)
 
-            if response.status_code != 200:
-                error_body = response.text
-                raise httpx.HTTPStatusError(
-                    f"Failed to create vault secret: {error_body}",
-                    request=response.request,
-                    response=response,
-                )
+        if response.status_code != 200:
+            error_body = response.text
+            raise httpx.HTTPStatusError(
+                f"Failed to create vault secret: {error_body}",
+                request=response.request,
+                response=response,
+            )
 
-            secret_id = response.json()
-            return UUID(secret_id)
+        secret_id = response.json()
+        return UUID(secret_id)
 
     async def upsert_platform_account(
         self,
@@ -195,22 +208,21 @@ class SupabaseClient:
         headers = self.headers.copy()
         headers["Prefer"] = "resolution=merge-duplicates,return=representation"
 
-        async with httpx.AsyncClient() as client:
-            response = await client.post(url, json=payload, headers=headers)
+        response = await self._get_client().post(url, json=payload, headers=headers)
 
-            if response.status_code not in (200, 201):
-                error_body = response.text
-                raise httpx.HTTPStatusError(
-                    f"Failed to upsert platform_account: {error_body}",
-                    request=response.request,
-                    response=response,
-                )
+        if response.status_code not in (200, 201):
+            error_body = response.text
+            raise httpx.HTTPStatusError(
+                f"Failed to upsert platform_account: {error_body}",
+                request=response.request,
+                response=response,
+            )
 
-            row = response.json()
-            # Response is a list when using return=representation
-            if isinstance(row, list):
-                row = row[0]
-            return UUID(row["id"])
+        row = response.json()
+        # Response is a list when using return=representation
+        if isinstance(row, list):
+            row = row[0]
+        return UUID(row["id"])
 
     async def insert_webhook_event(
         self,
@@ -222,7 +234,7 @@ class SupabaseClient:
 
         Only platform, payload, and signature are sent. id and received_at
         take their DB defaults; platform_account_id and client_id stay NULL —
-        n8n resolves them downstream (the receiver stays dumb, Rule #5).
+        they are resolved downstream (the receiver stays dumb, Rule #5).
 
         Args:
             platform: 'facebook' or 'instagram'
@@ -239,16 +251,119 @@ class SupabaseClient:
             "signature": signature,
         }
 
-        async with httpx.AsyncClient() as client:
-            response = await client.post(url, json=body, headers=self.headers)
+        response = await self._get_client().post(url, json=body, headers=self.headers)
 
-            if response.status_code not in (200, 201):
-                error_body = response.text
-                raise httpx.HTTPStatusError(
-                    f"Failed to insert webhook_event: {error_body}",
-                    request=response.request,
-                    response=response,
-                )
+        if response.status_code not in (200, 201):
+            error_body = response.text
+            raise httpx.HTTPStatusError(
+                f"Failed to insert webhook_event: {error_body}",
+                request=response.request,
+                response=response,
+            )
+
+    async def get_vault_secret(self, secret_name: str) -> str:
+        """Read a secret from Supabase Vault via the public.get_vault_secret RPC.
+
+        Per Decision #026 the RPC takes the secret NAME (text) and returns a
+        BARE JSON string scalar (the secret value), not an object.
+
+        The secret value is never logged and never included in error messages.
+
+        Args:
+            secret_name: The Vault secret name (Decision #025 convention:
+                platform_account_<platform>_<external_account_id>)
+
+        Returns:
+            The secret plaintext
+
+        Raises:
+            httpx.HTTPStatusError: If the request fails
+            ValueError: If the response body is not a JSON string
+        """
+        url = f"{self.base_url}/rest/v1/rpc/get_vault_secret"
+        payload = {"secret_name": secret_name}
+
+        response = await self._get_client().post(url, json=payload, headers=self.headers)
+
+        if response.status_code != 200:
+            raise httpx.HTTPStatusError(
+                f"Failed to get vault secret '{secret_name}': "
+                f"HTTP {response.status_code}",
+                request=response.request,
+                response=response,
+            )
+
+        secret = response.json()
+        if not isinstance(secret, str):
+            raise ValueError(
+                f"get_vault_secret returned a non-string body for "
+                f"'{secret_name}' (got {type(secret).__name__})"
+            )
+        return secret
+
+    async def list_active_platform_accounts(self, platform: str) -> list[Dict[str, Any]]:
+        """List all active platform_accounts rows for a platform.
+
+        Multi-tenant by construction (handoff §6): returns every row matching
+        the condition — never a specific account.
+
+        Args:
+            platform: 'facebook' or 'instagram'
+
+        Returns:
+            List of dicts with id, client_id, external_account_id, name,
+            last_synced_at
+
+        Raises:
+            httpx.HTTPStatusError: If the request fails
+        """
+        url = f"{self.base_url}/rest/v1/platform_accounts"
+        params = {
+            "platform": f"eq.{platform}",
+            "status": "eq.active",
+            "select": "id,client_id,external_account_id,name,last_synced_at",
+        }
+
+        response = await self._get_client().get(url, params=params, headers=self.headers)
+
+        if response.status_code != 200:
+            error_body = response.text
+            raise httpx.HTTPStatusError(
+                f"Failed to list platform_accounts: {error_body}",
+                request=response.request,
+                response=response,
+            )
+
+        return response.json()
+
+    async def update_last_synced_at(self, account_id: str, ts: datetime) -> None:
+        """Set platform_accounts.last_synced_at for one account.
+
+        Observability only (Decision #032) — this timestamp is NOT used as a
+        fetch filter.
+
+        Args:
+            account_id: The platform_accounts.id UUID
+            ts: The poll completion time
+
+        Raises:
+            httpx.HTTPStatusError: If the request fails
+        """
+        url = f"{self.base_url}/rest/v1/platform_accounts"
+        params = {"id": f"eq.{account_id}"}
+        payload = {"last_synced_at": ts.isoformat()}
+
+        response = await self._get_client().patch(
+            url, params=params, json=payload, headers=self.headers
+        )
+
+        if response.status_code not in (200, 204):
+            error_body = response.text
+            raise httpx.HTTPStatusError(
+                f"Failed to update last_synced_at: {error_body}",
+                request=response.request,
+                response=response,
+            )
 
     async def get_client_id_for_user(self, user_id: str) -> Optional[str]:
         """Look up user_profiles.client_id for the given auth user id.
@@ -262,21 +377,20 @@ class SupabaseClient:
         url = f"{self.base_url}/rest/v1/user_profiles"
         params = {"id": f"eq.{user_id}", "select": "client_id"}
 
-        async with httpx.AsyncClient() as client:
-            response = await client.get(url, params=params, headers=self.headers)
+        response = await self._get_client().get(url, params=params, headers=self.headers)
 
-            if response.status_code != 200:
-                error_body = response.text
-                raise httpx.HTTPStatusError(
-                    f"Failed to get user_profile: {error_body}",
-                    request=response.request,
-                    response=response,
-                )
+        if response.status_code != 200:
+            error_body = response.text
+            raise httpx.HTTPStatusError(
+                f"Failed to get user_profile: {error_body}",
+                request=response.request,
+                response=response,
+            )
 
-            rows = response.json()
-            if not rows:
-                return None
-            return rows[0].get("client_id")
+        rows = response.json()
+        if not rows:
+            return None
+        return rows[0].get("client_id")
 
     async def create_linked_account(
         self, client_id: UUID, facebook_account_id: UUID, instagram_account_id: UUID
@@ -304,17 +418,16 @@ class SupabaseClient:
         headers = self.headers.copy()
         headers["Prefer"] = "resolution=ignore-duplicates,return=minimal"
 
-        async with httpx.AsyncClient() as client:
-            response = await client.post(url, json=payload, headers=headers)
+        response = await self._get_client().post(url, json=payload, headers=headers)
 
-            # 201 = created, 200 = duplicate ignored
-            if response.status_code not in (200, 201):
-                error_body = response.text
-                raise httpx.HTTPStatusError(
-                    f"Failed to create linked_account: {error_body}",
-                    request=response.request,
-                    response=response,
-                )
+        # 201 = created, 200 = duplicate ignored
+        if response.status_code not in (200, 201):
+            error_body = response.text
+            raise httpx.HTTPStatusError(
+                f"Failed to create linked_account: {error_body}",
+                request=response.request,
+                response=response,
+            )
 
 
 # Singleton instance

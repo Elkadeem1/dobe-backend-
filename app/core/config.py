@@ -26,7 +26,6 @@ class Settings(BaseSettings):
     # ===== Phase B — Supabase =====
     SUPABASE_URL: Optional[str] = Field(default=None)
     SUPABASE_SERVICE_ROLE_KEY: Optional[str] = Field(default=None)
-    SUPABASE_JWT_SECRET: Optional[str] = Field(default=None)
     SUPABASE_JWT_AUDIENCE: str = Field(default="authenticated")
 
     @property
@@ -54,9 +53,14 @@ class Settings(BaseSettings):
     OAUTH_SUCCESS_REDIRECT_URL: Optional[str] = Field(default=None)
     OAUTH_FAILURE_REDIRECT_URL: Optional[str] = Field(default=None)
 
-    # ===== Phase B — FastAPI → n8n handoff =====
-    N8N_INTERNAL_TRIGGER_URL: Optional[str] = Field(default=None)
-    N8N_INTERNAL_AUTH_SECRET: Optional[str] = Field(default=None)
+    # ===== Background jobs (Decision #031) =====
+    JOBS_ENABLED: bool = Field(default=True)
+    HEARTBEAT_INTERVAL_SECONDS: int = Field(default=60)
+
+    # ===== Poller (Decisions #023, #032, #033) =====
+    POLL_INTERVAL_SECONDS: int = Field(default=30)
+    POSTS_PER_POLL: int = Field(default=25)
+    POLL_WATERMARK_MARGIN_SECONDS: int = Field(default=60)
 
 
 settings = Settings()

@@ -176,6 +176,102 @@ class MetaClient:
             data = response.json()
             return data.get("data", [])
 
+    async def fetch_page_feed(
+        self, page_token: str, page_id: str
+    ) -> List[Dict[str, Any]]:
+        """Fetch recent posts with ALL their comments from a Page's feed.
+
+        Per Decision #032: fetch by pagination (bounded by POSTS_PER_POLL),
+        NOT by a `since` time window — dedup happens downstream on upsert.
+
+        GET /{page_id}/feed?fields=id,message,created_time,
+        comments{id,from{id,name},message,created_time}&limit=...
+
+        Follows paging.next for posts up to the POSTS_PER_POLL cap, and for
+        each post follows the nested comments.paging.next to collect every
+        comment (comments paginate independently per post — confirmed live).
+
+        Args:
+            page_token: The Page access token
+            page_id: The Page's external account id
+
+        Returns:
+            Flat list of post dicts (id, message, created_time), each with a
+            "comments" key holding a plain list of comment dicts. Comments may
+            lack a "from" key entirely (Decision #023 / handoff §5.6).
+
+        Raises:
+            MetaAPIError: If the API call fails. Code 190 (invalid/expired
+                token) propagates so the caller can mark the account.
+        """
+        url = f"{self.base_url}/{page_id}/feed"
+        params = {
+            "access_token": page_token,
+            "fields": "id,message,created_time,"
+            "comments{id,from{id,name},message,created_time}",
+            "limit": settings.POSTS_PER_POLL,
+        }
+
+        posts: List[Dict[str, Any]] = []
+        async with httpx.AsyncClient(timeout=self.timeout) as client:
+            next_url: str | None = None
+            while len(posts) < settings.POSTS_PER_POLL:
+                if next_url is None:
+                    response = await client.get(url, params=params)
+                else:
+                    # paging.next is a full URL (token + cursor included)
+                    response = await client.get(next_url)
+
+                if response.status_code != 200:
+                    self._handle_error(response)
+
+                data = response.json()
+                for post in data.get("data", []):
+                    if len(posts) >= settings.POSTS_PER_POLL:
+                        break
+                    flat_post = dict(post)
+                    flat_post["comments"] = await self._collect_all_comments(
+                        client, post
+                    )
+                    posts.append(flat_post)
+
+                next_url = data.get("paging", {}).get("next")
+                if not next_url:
+                    break
+
+        return posts
+
+    async def _collect_all_comments(
+        self, client: httpx.AsyncClient, post: Dict[str, Any]
+    ) -> List[Dict[str, Any]]:
+        """Collect all comments of one post, following comments.paging.next.
+
+        Args:
+            client: The AsyncClient shared across this feed fetch
+            post: A post dict as returned by /feed (nested comments object)
+
+        Returns:
+            Plain list of comment dicts (empty if the post has no comments)
+
+        Raises:
+            MetaAPIError: If a comments-page fetch fails
+        """
+        comments_obj = post.get("comments")
+        if not comments_obj:
+            return []
+
+        comments: List[Dict[str, Any]] = list(comments_obj.get("data", []))
+        next_url = comments_obj.get("paging", {}).get("next")
+        while next_url:
+            response = await client.get(next_url)
+            if response.status_code != 200:
+                self._handle_error(response)
+            page = response.json()
+            comments.extend(page.get("data", []))
+            next_url = page.get("paging", {}).get("next")
+
+        return comments
+
 
 # Singleton instance
 meta_client = MetaClient()

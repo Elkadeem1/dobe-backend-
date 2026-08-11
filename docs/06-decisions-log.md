@@ -727,8 +727,80 @@ would duplicate. Current deployment is single process; the first scaling
 step is a dedicated worker process (same codebase, separate entry point
 registering the scheduler), never running the scheduler in multiple
 instances. Revisit at multi-worker scaling.
+
 ---
 
+### #032 — Poller fetch scope: paginate recent posts, dedup on upsert
+         (clarifies/supersedes #027's since-window approach for comments)
+
+**Date:** 2026-08-04
+**Question:** How does the FB-comments Poller decide what to fetch each
+cycle, given the live-confirmed limitation that /feed's `since` param filters
+by POST created_time — so a `last_synced_at`-based since silently misses new
+comments on older posts (verified live 2026-08-04: a since window excludes
+old posts entirely, including their recent comment activity)?
+**Choice:** Do NOT use `since` as the comment-fetch window. The Poller
+fetches recent posts by pagination (a bounded number of posts, config-driven,
+not time-filtered), walks each post's comments (following the nested
+comments.paging.next), and relies on upsert dedup (Rule #4, conflict on
+(platform_account_id, external_interaction_id)) to ignore already-seen
+comments. `last_synced_at` becomes a record of the last successful poll time
+(for monitoring/observability), NOT a fetch filter.
+**Reasoning:** Correctness over cost — no comment is ever missed, which a
+post-time `since` cannot guarantee. Re-scanning already-seen comments is
+cheap at MVP scale (single page, bounded posts) and the dedup-at-upsert model
+already tolerates overlap by design (#023). This removes the reason #027's
+temporary 7-day hardcode existed.
+**Rejected:** (a) since on post time — silently misses comments on old posts
+(the #027 limitation, now confirmed live, rejected as a correctness bug);
+(c) hybrid wider fixed window — still misses comments on posts older than the
+window, just less often; more config for a partial fix.
+**Trade-offs:** Re-fetches and re-checks comments seen in prior cycles every
+run (bounded by the posts-per-poll cap). If a page accumulates a very large
+number of posts/comments, per-cycle cost grows; revisit with a posts cap or
+cursor checkpoint then. For MVP single-page scale this is negligible.
+**Supersedes:** #027 (the temporary 7-day `since` hardcode and its
+last_synced_at-as-since follow-up are both dropped; last_synced_at is now
+observability-only for the Poller).
+
+---
+
+### #033 — Comment-level watermark filter (amends #032)
+
+**Date:** 2026-08-04
+**Question:** 4R.1's Poller stages every fetched comment on every cycle. At a
+30s interval on an 18-comment test page that is ~52k webhook_events rows/day,
+each one costing the Collection job a full processing pass (RPC calls
+included) only to be discarded as a duplicate. Dedup (#032) protects data
+correctness but not staging volume or wasted downstream work. How do we stop
+the flooding without reintroducing the `since` bug #032 rejected?
+**Choice:** Keep #032's fetch strategy unchanged — no `since` on /feed, all
+recent posts fetched by pagination — but filter the COMMENTS client-side
+before staging: a comment is only inserted into webhook_events if its
+`created_time` is newer than the account's `last_synced_at` (minus a small
+safety margin for clock skew). `last_synced_at` therefore becomes a genuine
+high-water mark again, but at the COMMENT level, not the post level.
+**Reasoning:** #032's rejection of `since` was specifically about /feed's
+`since` filtering by POST created_time, which hides old posts entirely along
+with their recent comment activity. Filtering on comment `created_time`
+after fetching has no such blind spot: every post is still fetched, so a new
+comment on a year-old post is still seen — it is simply not re-staged once
+already processed. This keeps correctness (nothing missed) and removes the
+volume problem.
+**Implementation notes:** last_synced_at NULL means first run — stage
+everything (backfill). Subtract a small margin (e.g. 60s) from the watermark;
+the dedup-at-upsert model (#032, Rule #4) absorbs the resulting small
+overlap. last_synced_at is still written only after a successful account
+poll.
+**Amends:** #032 — specifically its "last_synced_at is observability-only"
+clause. The fetch strategy in #032 (pagination-bounded, no `since`, dedup on
+upsert) is unchanged.
+**Trade-offs:** Comments edited after their created_time are not re-staged
+(acceptable — we ingest new comments, not edits). Relies on Graph's
+created_time being accurate and on comment timestamps being comparable to our
+stored watermark (both UTC).
+
+---
 
 ### Open Item — OAuth Redirect URLs Are Placeholders Pending Frontend
 

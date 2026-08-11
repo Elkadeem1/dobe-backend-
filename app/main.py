@@ -4,7 +4,9 @@ from fastapi import FastAPI
 
 from app.core.config import settings
 from app.core.logging import setup_logging
+from app.core.scheduler import register_jobs, scheduler
 from app.routers import auth_meta, health, webhooks_meta
+from app.services.supabase_client import supabase_client
 
 
 @asynccontextmanager
@@ -12,8 +14,14 @@ async def lifespan(app: FastAPI):
     """Application lifespan handler for startup and shutdown."""
     # Startup
     setup_logging()
+    if settings.JOBS_ENABLED:
+        register_jobs(scheduler)
+        scheduler.start()
     yield
-    # Shutdown (nothing needed yet)
+    # Shutdown
+    if scheduler.running:
+        scheduler.shutdown(wait=False)
+    await supabase_client.aclose()
 
 
 app = FastAPI(
